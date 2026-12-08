@@ -212,8 +212,15 @@ function defaultState() {
   return { answered: {}, wrongIds: [], examSeen: [], examSession: null };
 }
 function loadState() {
-  try { return {...defaultState(), ...JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}")}; }
-  catch { return defaultState(); }
+  try {
+    const saved = {...defaultState(), ...JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}")};
+    // Compatibilidad con la versión anterior: conserva como vistas las preguntas
+    // que ya tenían una respuesta guardada, pero libera las que solo se habían seleccionado.
+    if (Array.isArray(saved.examSeen) && saved.answered) {
+      saved.examSeen = saved.examSeen.filter(id => Object.prototype.hasOwnProperty.call(saved.answered, id));
+    }
+    return saved;
+  } catch { return defaultState(); }
 }
 function saveState() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
 function byId(id) { return document.getElementById(id); }
@@ -245,7 +252,7 @@ function updateHome() {
   byId("progressText").textContent=`${answered} de ${total}`;
   byId("progressPercent").textContent=Math.round(answered/total*100)+"%";
   byId("progressFill").style.width=(answered/total*100)+"%";
-  byId("examRemaining").textContent=unseen===total?"217 nuevas":`${unseen} nuevas`;
+  byId("examRemaining").textContent=unseen===0?"0 disponibles":`${unseen} disponibles`;
   document.querySelector('[data-mode="review"]').style.opacity=wrong?1:.65;
 }
 function startPractice() {
@@ -258,16 +265,15 @@ function startReview() {
   session={mode:"review",ids,index:0,results:[]}; beginSession();
 }
 function startExam() {
-  // Las preguntas ya utilizadas se guardan entre visitas y exámenes.
-  // El ciclo se reinicia recién cuando se agotaron todas.
-  let unseen=questions.filter(q=>!state.examSeen.includes(q.id));
+  // Solo se excluyen las preguntas que ya fueron respondidas en un examen.
+  // La selección se mezcla al azar y no se reinicia al agotar las preguntas.
+  const unseen=questions.filter(q=>!state.examSeen.includes(q.id));
   if(!unseen.length){
-    state.examSeen=[]; unseen=questions;
-    showToast("¡Completaste las 217! Comienza un nuevo ciclo.");
+    showToast("Ya respondiste todas las preguntas. Borrá el progreso para empezar de nuevo.");
+    return;
   }
   const selected=shuffle(unseen).slice(0,20);
-  state.examSeen=[...new Set([...state.examSeen,...selected.map(q=>q.id)])];
-  session={mode:"exam",ids:selected.map(q=>q.id),index:0,results:[]};
+  session={mode:"exam",ids:selected.map(q=>q.id),index:0,results:[],awaitingNext:false};
   state.examSession=session; saveState(); beginSession();
 }
 function beginSession() {
@@ -311,16 +317,27 @@ function answer(value) {
   byId("feedbackPanel").hidden=false;
   byId("answerPrompt").textContent=correct?"¡Bien! Seguí así.":"Revisá la explicación para aprender del error.";
   session.results.push({id:currentQuestion.id,correct});
+  // Una pregunta queda bloqueada para futuros exámenes apenas se responde.
+  if(session.mode==="exam" && !state.examSeen.includes(currentQuestion.id)) {
+    state.examSeen.push(currentQuestion.id);
+  }
   state.answered[currentQuestion.id]=correct;
   if(correct)state.wrongIds=state.wrongIds.filter(id=>id!==currentQuestion.id);
   else if(!state.wrongIds.includes(currentQuestion.id))state.wrongIds.push(currentQuestion.id);
+  if(session.mode==="exam") {
+    session.awaitingNext=true;
+    state.examSession=session;
+  }
   saveState();updateHome();
   byId("nextQuestion").disabled=false;
 }
 function nextQuestion() {
   if(byId("nextQuestion").disabled)return;
   session.index++;
-  if(session.mode==="exam"){state.examSession=session;saveState();}
+  if(session.mode==="exam"){
+    session.awaitingNext=false;
+    state.examSession=session;saveState();
+  }
   renderQuestion();
 }
 function finishSession() {
@@ -335,18 +352,36 @@ function finishSession() {
   byId("resultSymbol").textContent=percent>=70?"✓":"↗";
   byId("resultTitle").textContent=percent>=90?"¡Excelente trabajo!":percent>=70?"¡Muy bien!": "¡A seguir practicando!";
   byId("resultCopy").textContent=session.mode==="exam"?"Terminaste tu examen. Este resultado ya se guardó en tu progreso.":"Terminaste esta sesión de estudio.";
-  byId("cycleNote").textContent=session.mode==="exam"?`Se marcaron ${total} preguntas como vistas. No volverán a aparecer en el modo examen hasta completar el ciclo de ${questions.length} preguntas.`:"";
+  byId("cycleNote").textContent=session.mode==="exam"?`Las ${total} preguntas que respondiste quedaron guardadas y no volverán a aparecer en modo examen. Para repetirlas, usá Borrar progreso.`:"";
   byId("reviewButton").style.display=state.wrongIds.length?"inline-block":"none";
   showScreen("resultScreen");
 }
-function goHome(){session=null;currentQuestion=null;updateHome();showScreen("homeScreen");}
+function goHome(){
+  session=null; currentQuestion=null;
+  // Si se abandona un examen, las ya respondidas quedan guardadas; las pendientes
+  // vuelven a estar disponibles en un próximo examen.
+  state.examSession=null; saveState();
+  updateHome(); showScreen("homeScreen");
+}
 async function init(){
   try{
     questions=JSON.parse(byId("question-data").textContent);
     if(!Array.isArray(questions)||!questions.length)throw new Error("El archivo de preguntas está vacío");
     // Si una sesión de examen quedó abierta, se recupera para no perder su continuidad.
-    if(state.examSession && state.examSession.mode==="exam" && state.examSession.index<state.examSession.ids.length){
+    if(state.examSession && state.examSession.mode==="exam"){
       session=state.examSession;
+      // Si se cerró o actualizó la página después de responder, avanza sin repetirla.
+      if(session.awaitingNext){
+        session.index++;
+        session.awaitingNext=false;
+        state.examSession=session;
+        saveState();
+      }
+      if(session.index>=session.ids.length){
+        state.examSession=null;
+        session=null;
+        saveState();
+      }
     }
     updateHome();
     if(session)beginSession();
